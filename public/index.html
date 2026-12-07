@@ -1,0 +1,299 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Match Scanner — Dixon-Coles Poisson Dashboard</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <h1>Match Scanner</h1>
+      <p class="subtitle">Dixon-Coles Poisson Straight-Winner Dashboard</p>
+    </header>
+
+    <section class="controls" aria-label="Scanner controls">
+      <input type="date" id="matchDate" aria-label="Match date" />
+      <input type="text" id="matchDateDisplay" readonly aria-label="Formatted date" />
+
+      <select id="leagueFilter" aria-label="League or watchlist filter">
+        <option value="ALL">All Leagues</option>
+        <option value="WATCHLIST_5">5-Team Watchlist Only</option>
+      </select>
+
+      <select id="statusFilter" aria-label="Pick status filter">
+        <option value="ALL">All Statuses</option>
+        <option value="QUALIFIED">Qualified Only</option>
+        <option value="DRAW_TRAP">Draw Trap Only</option>
+        <option value="NO_VALUE">No Value Only</option>
+      </select>
+
+      <label class="slider-group" for="minConf">
+        <span>Min Conf</span>
+        <input type="range" id="minConf" min="0" max="100" value="0" />
+        <span id="minConfValue">0</span>
+      </label>
+
+      <button type="button" id="exportCsvBtn" disabled>Export CSV</button>
+      <button type="button" id="scanBtn" class="btn-primary">Scan Picks</button>
+    </section>
+
+    <section class="summary-grid" aria-label="Summary metrics">
+      <div class="card">
+        <span class="card-label">QUALIFIED PICKS</span>
+        <strong id="qualifiedCount">—</strong>
+      </div>
+      <div class="card">
+        <span class="card-label">TOP BANKER</span>
+        <strong id="topBanker">—</strong>
+      </div>
+      <div class="card">
+        <span class="card-label">HIGHEST WIN PROBABILITY</span>
+        <strong id="highestWinProb">—</strong>
+      </div>
+    </section>
+
+    <p id="scanMeta" class="subtitle scan-meta">
+      Scanned: 0 fixtures (0 teams) · Replaced in Top 5: 0 · Source: —
+    </p>
+
+    <div id="errorBanner" class="error-banner" role="alert" hidden></div>
+
+    <section class="table-wrap" aria-label="Match picks">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>LEAGUE</th>
+            <th>FIXTURE</th>
+            <th>PICK</th>
+            <th>WIN %</th>
+            <th>DRAW %</th>
+            <th>EXPECTED GOALS (XG)</th>
+            <th>H2H WT</th>
+            <th>EDGE %</th>
+            <th>STAKE %</th>
+            <th>STATUS</th>
+            <th>CONFIDENCE</th>
+          </tr>
+        </thead>
+        <tbody id="picksTableBody">
+          <tr>
+            <td colspan="12" class="empty-state">No picks loaded yet. Click Scan Picks.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    const WATCHLIST_5_TEAMS = new Set([
+      "Arsenal",
+      "Manchester City",
+      "Liverpool",
+      "Real Madrid",
+      "Barcelona"
+    ]);
+
+    let latestPicks = [];
+
+    function getTodayLocalISO() {
+      const now = new Date();
+      const offsetMs = now.getTimezoneOffset() * 60000;
+      return new Date(now.getTime() - offsetMs).toISOString().split("T")[0];
+    }
+
+    function syncDateInputs(isoDate) {
+      const dateInput = document.getElementById("matchDate");
+      const displayInput = document.getElementById("matchDateDisplay");
+      if (dateInput) dateInput.value = isoDate;
+      if (displayInput) displayInput.value = isoDate;
+    }
+
+    function setError(message) {
+      const banner = document.getElementById("errorBanner");
+      if (!message) {
+        banner.textContent = "";
+        banner.hidden = true;
+        return;
+      }
+      banner.textContent = `Error: ${message}`;
+      banner.hidden = false;
+    }
+
+    function isWatchlistMatch(fixtureText = "") {
+      const normalized = fixtureText.toLowerCase();
+      return Array.from(WATCHLIST_5_TEAMS).some((team) =>
+        normalized.includes(team.toLowerCase())
+      );
+    }
+
+    function formatSignedPct(val) {
+      const num = Number(val ?? 0);
+      return `${num > 0 ? "+" : ""}${num.toFixed(1)}%`;
+    }
+
+    function edgeClass(val) {
+      const num = Number(val ?? 0);
+      if (num > 0) return "edge-pos";
+      if (num < 0) return "edge-neg";
+      return "";
+    }
+
+    function updateScanMeta(data) {
+      const metaEl = document.getElementById("scanMeta");
+      if (!metaEl) return;
+      const fixturesScanned = Number(data?.totalScanned ?? 0);
+      const teamsScanned = fixturesScanned * 2;
+      const replaced = Number(data?.replacedCount ?? 0);
+      const source = data?.source || "—";
+      metaEl.textContent = `Scanned: ${fixturesScanned} fixtures (${teamsScanned} teams) · Replaced in Top 5: ${replaced} · Source: ${source}`;
+    }
+
+    async function scanPicks() {
+      setError("");
+      const date = document.getElementById("matchDate").value || getTodayLocalISO();
+      const filterMode = document.getElementById("leagueFilter").value;
+      const statusFilter = document.getElementById("statusFilter").value;
+      const minConf = Number(document.getElementById("minConf").value || 0);
+      const tbody = document.getElementById("picksTableBody");
+
+      tbody.innerHTML = `<tr><td colspan="12" class="empty-state">Scanning picks...</td></tr>`;
+
+      try {
+        const res = await fetch(`/api/picks?date=${encodeURIComponent(date)}&minConf=${minConf}`);
+        const rawText = await res.text();
+
+        let data;
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          throw new Error(
+            "Server returned HTML instead of JSON. Start your TypeScript backend server (e.g., npx tsx src/server.ts) rather than serving static files alone."
+          );
+        }
+
+        if (!res.ok) {
+          throw new Error(data.error || `Request failed with status ${res.status}`);
+        }
+
+        updateScanMeta(data);
+
+        const rows = Array.isArray(data.picks) ? data.picks : Array.isArray(data) ? data : [];
+        const filtered = rows.filter((item) => {
+          const conf = Number(item.confidence ?? 0);
+          const passesConf = conf >= minConf;
+          const passesWatchlist =
+            filterMode !== "WATCHLIST_5" || isWatchlistMatch(item.fixture);
+          const passesStatus =
+            statusFilter === "ALL" || item.status === statusFilter;
+          return passesConf && passesWatchlist && passesStatus;
+        });
+
+        latestPicks = filtered;
+        renderPicks(filtered);
+      } catch (err) {
+        latestPicks = [];
+        document.getElementById("qualifiedCount").textContent = "—";
+        document.getElementById("topBanker").textContent = "—";
+        document.getElementById("highestWinProb").textContent = "—";
+        document.getElementById("exportCsvBtn").disabled = true;
+        tbody.innerHTML = `<tr><td colspan="12" class="empty-state">Failed to load picks.</td></tr>`;
+        setError(err.message || "Unexpected error while scanning picks.");
+      }
+    }
+
+    function renderPicks(picks) {
+      const tbody = document.getElementById("picksTableBody");
+      const qualifiedEl = document.getElementById("qualifiedCount");
+      const topBankerEl = document.getElementById("topBanker");
+      const highestWinEl = document.getElementById("highestWinProb");
+      const exportBtn = document.getElementById("exportCsvBtn");
+
+      qualifiedEl.textContent = String(picks.length);
+
+      if (!picks.length) {
+        topBankerEl.textContent = "—";
+        highestWinEl.textContent = "—";
+        exportBtn.disabled = true;
+        tbody.innerHTML = `<tr><td colspan="12" class="empty-state">No matching picks for this date/filter.</td></tr>`;
+        return;
+      }
+
+      const sortedByWin = [...picks].sort((a, b) => Number(b.winPct ?? 0) - Number(a.winPct ?? 0));
+      topBankerEl.textContent = sortedByWin[0].fixture || "—";
+      highestWinEl.textContent = `${Number(sortedByWin[0].winPct ?? 0).toFixed(1)}%`;
+      exportBtn.disabled = false;
+
+      tbody.innerHTML = picks
+        .map(
+          (row, idx) => `
+          <tr>
+            <td>${idx + 1}</td>
+            <td>${row.league ?? "—"}</td>
+            <td>${row.fixture ?? "—"}</td>
+            <td>${row.pick ?? "—"}</td>
+            <td>${Number(row.winPct ?? 0).toFixed(1)}%</td>
+            <td>${Number(row.drawPct ?? 0).toFixed(1)}%</td>
+            <td>${row.xg ?? "—"}</td>
+            <td>${row.h2hWeight ?? "—"}</td>
+            <td class="${edgeClass(row.edgePct)}">${formatSignedPct(row.edgePct)}</td>
+            <td>${Number(row.kellyStakePct ?? 0).toFixed(2)}%</td>
+            <td>${row.status ?? "—"}</td>
+            <td>${Number(row.confidence ?? 0).toFixed(0)}%</td>
+          </tr>`
+        )
+        .join("");
+    }
+
+    function exportCsv() {
+      if (!latestPicks.length) return;
+      const headers = ["#", "League", "Fixture", "Pick", "Win %", "Draw %", "xG", "H2H Wt", "Edge %", "Stake %", "Status", "Confidence"];
+      const lines = [
+        headers.join(","),
+        ...latestPicks.map((r, i) =>
+          [
+            i + 1,
+            `"${String(r.league ?? "").replaceAll('"', '""')}"`,
+            `"${String(r.fixture ?? "").replaceAll('"', '""')}"`,
+            `"${String(r.pick ?? "").replaceAll('"', '""')}"`,
+            Number(r.winPct ?? 0).toFixed(1),
+            Number(r.drawPct ?? 0).toFixed(1),
+            `"${String(r.xg ?? "").replaceAll('"', '""')}"`,
+            `"${String(r.h2hWeight ?? "").replaceAll('"', '""')}"`,
+            Number(r.edgePct ?? 0).toFixed(1),
+            Number(r.kellyStakePct ?? 0).toFixed(2),
+            `"${String(r.status ?? "").replaceAll('"', '""')}"`,
+            Number(r.confidence ?? 0).toFixed(0)
+          ].join(",")
+        )
+      ];
+
+      const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `match-scanner-${document.getElementById("matchDate").value || getTodayLocalISO()}.csv`;
+      link.click();
+      URL.revokeObjectURL(url);
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      const today = getTodayLocalISO();
+      syncDateInputs(today);
+
+      document.getElementById("matchDate").addEventListener("change", (e) => {
+        syncDateInputs(e.target.value || getTodayLocalISO());
+      });
+
+      document.getElementById("minConf").addEventListener("input", (e) => {
+        document.getElementById("minConfValue").textContent = e.target.value;
+      });
+
+      document.getElementById("scanBtn").addEventListener("click", scanPicks);
+      document.getElementById("exportCsvBtn").addEventListener("click", exportCsv);
+    });
+  </script>
+</body>
+</html>
